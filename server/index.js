@@ -1,7 +1,15 @@
-// Servidor HTTP + WebSocket da plataforma de apostas.
+// HTTP + WebSocket gateway.
 //
-// HTTP:  /api/events, /api/bets, /api/balance — operações pontuais
-// WS:    /stream     — feed contínuo de odds, placares e status de mercados
+// Responsibilities:
+//   - serve the static SPA from /public
+//   - expose a small REST surface for events, balance and bet placement
+//   - run a WebSocket endpoint at /stream that delivers:
+//       * an initial snapshot of every event + the connecting user's balance
+//       * a stream of `updates` (changed events) every engine tick
+//       * `event:finished`, `balance`, and `bet:settled` notifications
+//
+// All non-trivial state lives in `engine` (events) and `betting` (users/bets);
+// this file is just the transport layer between them and the network.
 
 import express from 'express';
 import http from 'node:http';
@@ -20,6 +28,10 @@ app.use(express.json());
 app.use(express.static(PUBLIC_DIR));
 
 // --- REST -------------------------------------------------------------------
+//
+// All write endpoints require an `x-user-id` header. The server will create
+// the user with a R$ 1,000 starting balance on first sight — there is no
+// authentication or signup flow in this demo.
 
 app.get('/api/events', (_req, res) => {
   res.json({ events: engine.snapshot() });
@@ -43,6 +55,8 @@ app.get('/api/bets', (req, res) => {
   res.json({ bets: betting.listBets(userId) });
 });
 
+// placeBet throws typed errors with a `statusCode` field (400/409) that we
+// translate directly into the HTTP response.
 app.post('/api/bets', (req, res) => {
   const userId = requireUser(req, res);
   if (!userId) return;
@@ -65,24 +79,30 @@ function requireUser(req, res) {
 }
 
 // --- WebSocket --------------------------------------------------------------
+//
+// The WS server shares the HTTP server's port via `noServer`-style upgrade
+// handling provided by `ws` when constructed with `{ server }`. Clients
+// connect to `/stream?userId=…`; we tag each socket with that userId so we
+// can route user-specific messages (balance, bet:settled) selectively.
 
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/stream' });
 
-// Cada conexão WS é registrada com um userId (fornecido na query string).
-// O servidor envia:
-//  - snapshot inicial
-//  - updates por tick (odds, placar, suspensão)
-//  - eventos personalizados de saldo e liquidação de apostas para o userId
 const clients = new Set();
 
 wss.on('connection', (ws, req) => {
+  // The userId is sent as a query parameter so the client can use the same
+  // value it stores in localStorage. Fallback to 'anon' so misconfigured
+  // clients still receive the public market stream.
   const url = new URL(req.url, 'http://localhost');
   const userId = url.searchParams.get('userId') || 'anon';
   ws.userId = userId;
   ws.isAlive = true;
   clients.add(ws);
 
+  // First message after connect is always the snapshot. It includes the
+  // current balance for the connecting user so the UI can render in one shot
+  // without an extra REST round-trip.
   send(ws, { type: 'snapshot', events: engine.snapshot(), balance: betting.getBalance(userId) });
 
   ws.on('pong', () => { ws.isAlive = true; });
@@ -90,17 +110,25 @@ wss.on('connection', (ws, req) => {
   ws.on('error', () => clients.delete(ws));
 });
 
-// Heartbeat: derruba conexões mortas após 30s sem pong.
+// Heartbeat. Browsers can disappear without a TCP FIN (closed laptop lid,
+// network drop, etc). Without this loop those zombie sockets would stay in
+// `clients` forever and waste send work. ping/pong every 30s; sockets that
+// haven't responded since the last ping are terminated.
 const heartbeat = setInterval(() => {
   for (const ws of clients) {
     if (!ws.isAlive) { ws.terminate(); clients.delete(ws); continue; }
     ws.isAlive = false;
-    try { ws.ping(); } catch { /* ignore */ }
+    try { ws.ping(); } catch { /* socket is in a bad state — let close handle it */ }
   }
 }, 30_000);
 
-// Broadcast de updates do motor.
+// --- Broadcast bridges ------------------------------------------------------
+//
+// Engine events fan out to all clients; betting events are routed to the
+// owning user's sockets only.
+
 engine.on('updates', (events) => {
+  // Serialize once and reuse the buffer for every socket.
   const payload = JSON.stringify({ type: 'updates', events });
   for (const ws of clients) {
     if (ws.readyState === ws.OPEN) ws.send(payload);
@@ -114,7 +142,6 @@ engine.on('finished', (evt) => {
   }
 });
 
-// Mensagens dirigidas a um userId específico (saldo, liquidação).
 betting.on('bet:settled', (bet) => {
   const payload = JSON.stringify({ type: 'bet:settled', bet });
   for (const ws of clients) {
@@ -129,8 +156,9 @@ const sendBalance = (userId, balance) => {
   }
 };
 
-// Encaminha eventos de saldo dinâmicos — registramos um listener por usuário
-// na primeira vez que vemos esse userId conectar.
+// `balance:<userId>` is emitted dynamically per-user, so we lazily wire up a
+// listener the first time we see a given userId connect. Without the guard
+// we'd attach a duplicate listener on every reconnect.
 const wiredUsers = new Set();
 wss.on('connection', (ws) => {
   if (!wiredUsers.has(ws.userId)) {
@@ -152,6 +180,8 @@ server.listen(PORT, () => {
   console.log(`WebSocket em ws://localhost:${PORT}/stream`);
 });
 
+// Graceful shutdown — stop the engine timer first so we don't try to emit
+// updates into a closing WebSocket server.
 const shutdown = () => {
   clearInterval(heartbeat);
   engine.stop();

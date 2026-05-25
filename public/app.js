@@ -1,10 +1,22 @@
-// Cliente OddsStream
-// - Mantém um modelo local de eventos derivado do snapshot inicial + updates WS
-// - Re-renderiza por evento (não a página toda) e anima mudanças de preço
-// - Cupom de aposta com proteção contra movimentos de cotação acima de 5%
-// - Reconexão automática com backoff exponencial
+// OddsStream client.
+//
+// Responsibilities:
+//   - hold a local model of every event, hydrated from the WebSocket snapshot
+//     and kept in sync via tick-level update messages;
+//   - render the events grid once, then patch the DOM surgically on every
+//     update (no full re-paint) and animate price changes;
+//   - drive the betslip: stake input, return preview, price-change protection,
+//     submission to the REST endpoint;
+//   - keep the WebSocket connected through transient failures via exponential
+//     backoff, and replay the snapshot after each reconnect.
+//
+// The whole file is one IIFE so nothing leaks into window globals.
 
 (() => {
+  // ---- Identity ---------------------------------------------------------
+  // The userId is persisted to localStorage on first visit and sent both as
+  // the REST `x-user-id` header and the WebSocket `?userId=` query string,
+  // so the wallet/history is consistent across both transports.
   const USER_KEY = 'oddsstream:userId';
   let userId = localStorage.getItem(USER_KEY);
   if (!userId) {
@@ -12,15 +24,20 @@
     localStorage.setItem(USER_KEY, userId);
   }
 
+  // ---- Local state ------------------------------------------------------
   const state = {
-    events: new Map(),
+    events: new Map(),     // eventId -> Event (server-shaped)
     balance: 0,
     sportFilter: 'all',
-    selectedBet: null, // { eventId, marketId, selectionId, price }
+    // The selection the user is about to bet on. `price` is updated as the
+    // server pushes new ticks so the slip always shows the live price; the
+    // value submitted to the server is captured at click time and lives in
+    // the request body instead.
+    selectedBet: null,     // { eventId, marketId, selectionId, price }
     bets: [],
   };
 
-  // ---- Elementos --------------------------------------------------------
+  // ---- DOM handles ------------------------------------------------------
   const $events    = document.getElementById('events');
   const $balance   = document.getElementById('balance');
   const $connDot   = document.getElementById('conn-dot');
@@ -39,11 +56,16 @@
   const $clear     = document.getElementById('clear-bet');
   const $toasts    = document.getElementById('toasts');
 
-  // ---- Formatadores -----------------------------------------------------
+  // ---- Formatters -------------------------------------------------------
   const fmtMoney = (n) => 'R$ ' + Number(n).toFixed(2).replace('.', ',');
   const fmtOdds  = (n) => Number(n).toFixed(2);
 
   // ---- WebSocket --------------------------------------------------------
+  //
+  // Single long-lived socket. On `close`/`error` we schedule a reconnect
+  // with exponential backoff (1s, 2s, 4s, …, capped at 30s) so a flaky
+  // network or server restart heals silently. Each successful connect
+  // replays the snapshot, so we never have to reconcile partial state.
   let ws = null;
   let reconnectAttempt = 0;
   let reconnectTimer = null;
@@ -87,10 +109,12 @@
     $connLabel.textContent = label;
   }
 
-  // ---- Roteamento de mensagens ------------------------------------------
+  // ---- Server message router --------------------------------------------
   function handleMessage(msg) {
     switch (msg.type) {
       case 'snapshot':
+        // Full state replacement — used on first connect and after every
+        // reconnect, so the UI is always a faithful copy of the server view.
         state.events.clear();
         for (const evt of msg.events) state.events.set(evt.id, evt);
         if (typeof msg.balance === 'number') updateBalance(msg.balance);
@@ -98,6 +122,7 @@
         loadBets();
         break;
       case 'updates':
+        // Per-tick deltas — apply each event surgically.
         for (const evt of msg.events) applyEventUpdate(evt);
         break;
       case 'event:finished':
@@ -131,18 +156,28 @@
     $balance.textContent = fmtMoney(b);
   }
 
-  // ---- Render -----------------------------------------------------------
+  // ---- Rendering --------------------------------------------------------
+  //
+  // Strategy:
+  //   - renderAll() rebuilds the events list from scratch (only used on
+  //     snapshot, filter change, or when an event needs to appear/disappear
+  //     because of those);
+  //   - renderEvent() patches the existing DOM nodes for a single event,
+  //     touching only score/clock/status/prices. This is what runs on every
+  //     tick, so it must be cheap and must not flicker.
+
   function renderAll() {
     $events.innerHTML = '';
     const visible = Array.from(state.events.values())
       .filter((e) => state.sportFilter === 'all' || e.sport === state.sportFilter)
       .sort(sortEvents);
     for (const evt of visible) {
-      const el = buildEventEl(evt);
-      $events.appendChild(el);
+      $events.appendChild(buildEventEl(evt));
     }
   }
 
+  // Live events first, then pre-match by start time, then finished at the
+  // bottom — matches how real sportsbooks order their grids.
   function sortEvents(a, b) {
     if (a.live !== b.live) return a.live ? -1 : 1;
     if (a.finished !== b.finished) return a.finished ? 1 : -1;
@@ -152,11 +187,13 @@
   function renderEvent(next, prev) {
     let el = document.getElementById('evt-' + next.id);
     if (!el) {
-      // Talvez não esteja no filtro corrente; re-render se mudou de status.
+      // The event isn't in the current filter view. If it has just changed
+      // status (e.g. went live), fall back to a full re-render so the sort
+      // order is correct.
       if (state.sportFilter === 'all' || next.sport === state.sportFilter) renderAll();
       return;
     }
-    // Atualiza score / clock / status.
+    // Score and clock are tiny text updates — no animation needed.
     const $score = el.querySelector('.score');
     if ($score) $score.textContent = `${next.score.home} - ${next.score.away}`;
     const $clock = el.querySelector('.clock');
@@ -164,20 +201,22 @@
     el.classList.toggle('suspended', !!(next.suspendedUntil && next.suspendedUntil > Date.now()));
     el.classList.toggle('finished', !!next.finished);
 
-    // Atualiza odds com flash up/down.
+    // Price updates: only touch the DOM if the displayed price actually
+    // changed (>= 0.005), and trigger a one-shot up/down flash animation
+    // by removing the class, forcing a reflow, and re-adding it.
     for (const mkt of next.markets) {
       for (const sel of mkt.selections) {
         const id = `sel-${next.id}-${mkt.id}-${sel.id}`;
         const $sel = document.getElementById(id);
         if (!$sel) continue;
         const $price = $sel.querySelector('.price');
-        const oldText = $price.textContent;
-        const oldVal = parseFloat(oldText);
+        const oldVal = parseFloat($price.textContent);
         const newVal = sel.price;
         if (Math.abs(oldVal - newVal) >= 0.005) {
           $price.textContent = fmtOdds(newVal);
           $sel.classList.remove('up', 'down');
-          // forçar reflow para reiniciar animação
+          // Reading offsetWidth forces a synchronous layout; without it the
+          // browser would batch the remove + add and skip the animation.
           void $sel.offsetWidth;
           $sel.classList.add(newVal > oldVal ? 'up' : 'down');
         }
@@ -185,7 +224,10 @@
       }
     }
 
-    // Se a aposta selecionada é desse evento, mantém o preço atualizado no cupom.
+    // Keep the betslip's displayed price in sync if it's currently showing
+    // a selection from this event. The slip shows the *live* price; what
+    // gets submitted (state.selectedBet.price) is also kept in sync but
+    // protected against shocks by the server's >5% drift check.
     if (state.selectedBet && state.selectedBet.eventId === next.id) {
       const mkt = next.markets.find((m) => m.id === state.selectedBet.marketId);
       const sel = mkt?.selections.find((s) => s.id === state.selectedBet.selectionId);
@@ -257,10 +299,12 @@
     return `${evt.clock.period} · ${String(evt.clock.minute).padStart(2, '0')}'`;
   }
 
-  // ---- Cupom de aposta --------------------------------------------------
+  // ---- Betslip ----------------------------------------------------------
   function selectBet(eventId, marketId, selectionId) {
     const evt = state.events.get(eventId);
     if (!evt) return;
+    // Refuse clicks on suspended or finished events — matches the server's
+    // own validation and gives instant feedback instead of waiting for a 400.
     if (evt.suspendedUntil && evt.suspendedUntil > Date.now()) {
       toast('Mercado suspenso. Aguarde…', 'warn');
       return;
@@ -280,7 +324,6 @@
     $bsError.classList.add('hidden');
     recomputeReturn();
 
-    // Realça a seleção ativa visualmente.
     document.querySelectorAll('.selection.active').forEach((n) => n.classList.remove('active'));
     document.getElementById(`sel-${eventId}-${marketId}-${selectionId}`)?.classList.add('active');
   }
@@ -299,6 +342,7 @@
       $bsReturn.textContent = fmtMoney(0);
       return;
     }
+    // Decimal-odds payout: stake × price (includes the stake itself).
     $bsReturn.textContent = fmtMoney(stake * state.selectedBet.price);
   }
 
@@ -324,11 +368,15 @@
           marketId: state.selectedBet.marketId,
           selectionId: state.selectedBet.selectionId,
           stake,
+          // expectedPrice is checked server-side. If the live price has
+          // drifted more than 5% we'll get back 409 + newPrice.
           expectedPrice: state.selectedBet.price,
         }),
       });
       const data = await res.json();
       if (!res.ok) {
+        // Server says the price moved — patch the slip so the user can
+        // re-submit at the new price instead of being silently re-quoted.
         if (data.newPrice) {
           state.selectedBet.price = data.newPrice;
           $bsPrice.textContent = fmtOdds(data.newPrice);
@@ -354,14 +402,14 @@
     $bsError.classList.remove('hidden');
   }
 
-  // ---- Histórico --------------------------------------------------------
+  // ---- History ----------------------------------------------------------
   async function loadBets() {
     try {
       const res = await fetch('/api/bets', { headers: { 'x-user-id': userId } });
       const data = await res.json();
       state.bets = data.bets || [];
       renderHistory();
-    } catch { /* ignore */ }
+    } catch { /* offline — the WS reconnect will re-trigger this */ }
   }
 
   function upsertBet(bet) {
@@ -407,7 +455,7 @@
     }, 3500);
   }
 
-  // ---- Bindings ---------------------------------------------------------
+  // ---- Event bindings ---------------------------------------------------
   document.querySelectorAll('.filter').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('.filter').forEach((b) => b.classList.remove('active'));

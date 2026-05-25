@@ -1,6 +1,16 @@
-// Catálogo inicial de eventos esportivos. O motor de odds usa este snapshot
-// como ponto de partida e flutua os preços ao longo do tempo.
+// Seed catalogue of sporting events used by the OddsEngine at startup.
+//
+// Each entry is a canonical Event (see the "Data model" section of README.md).
+// The engine clones these into its in-memory state and then mutates the clones
+// over time — this file is only ever read once at boot.
+//
+// Some events are seeded as `live: true` with a clock and a non-zero score so
+// that a fresh server immediately shows the kind of in-play action the demo is
+// about. Others are `live: false` with a future `startTime`, so the tick loop
+// can promote them and clients can observe the pre-match → live transition.
 
+// Soccer markets: 1X2, totals 2.5, and BTTS — the three most common in-play
+// markets on real betting sites.
 const SOCCER_MARKETS = (homeName, awayName) => [
   {
     id: 'match_winner',
@@ -29,6 +39,7 @@ const SOCCER_MARKETS = (homeName, awayName) => [
   },
 ];
 
+// Basketball uses a higher total line; only moneyline (no draws) + totals.
 const BASKET_MARKETS = (homeName, awayName) => [
   {
     id: 'match_winner',
@@ -48,6 +59,7 @@ const BASKET_MARKETS = (homeName, awayName) => [
   },
 ];
 
+// Tennis: moneyline + total sets (uses best-of-3 in this demo).
 const TENNIS_MARKETS = (homeName, awayName) => [
   {
     id: 'match_winner',
